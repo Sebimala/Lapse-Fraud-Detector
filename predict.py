@@ -11,16 +11,25 @@ import pandas as pd
 
 MODEL_PATH = os.path.join(os.path.dirname(__file__), "activity_tree.joblib")
 
-FEATURE_COLS = [
+DEFAULT_FEATURE_COLS = [
     "r_mean", "g_mean", "b_mean",
     "r_std", "g_std", "b_std",
     "sat_mean", "val_mean",
     "edge_density", "center_edge_density",
     "frame_diff", "changed_pixel_ratio",
     "diff_roll_mean", "changed_roll_mean",
+    "edge_roll_mean", "diff_roll_std",
 ]
 
-model = joblib.load(MODEL_PATH)
+loaded = joblib.load(MODEL_PATH)
+if isinstance(loaded, dict):
+    model = loaded["model"]
+    DEFAULT_THRESHOLD = float(loaded.get("threshold", 0.70))
+    FEATURE_COLS = loaded.get("feature_cols", DEFAULT_FEATURE_COLS)
+else:
+    model = loaded
+    DEFAULT_THRESHOLD = 0.70
+    FEATURE_COLS = DEFAULT_FEATURE_COLS
 
 
 def extract_video_features(video_url: str, sample_every_sec: float = 0.25) -> pd.DataFrame:
@@ -107,33 +116,53 @@ def extract_video_features(video_url: str, sample_every_sec: float = 0.25) -> pd
 
     df["diff_roll_mean"] = df["frame_diff"].rolling(5, center=True, min_periods=1).mean()
     df["changed_roll_mean"] = df["changed_pixel_ratio"].rolling(5, center=True, min_periods=1).mean()
+    df["edge_roll_mean"] = df["center_edge_density"].rolling(5, center=True, min_periods=1).mean()
+    df["diff_roll_std"] = df["frame_diff"].rolling(5, center=True, min_periods=1).std().fillna(0.0)
     return df
 
 
-def predict(video_url: str, sample_every_sec: float = 0.25, threshold: float = 0.5) -> list[list[float]]:
+def predict(video_url: str, sample_every_sec: float = 0.25, threshold: float | None = None) -> list[list[float]]:
     """Returns predicted [start, end] segments for a single timelapse URL."""
     feat_df = extract_video_features(video_url, sample_every_sec=sample_every_sec)
     if feat_df.empty:
         return []
 
-    probs = np.asarray(model.predict_proba(feat_df[FEATURE_COLS]))
-    feat_df["prob"] = probs[:, 1]
-    feat_df["smooth_prob"] = feat_df["prob"].rolling(window=3, center=True, min_periods=1).mean()
-    feat_df["is_flagged"] = feat_df["smooth_prob"] >= threshold
-    feat_df["block"] = (feat_df["is_flagged"] != feat_df["is_flagged"].shift()).cumsum()
+    thresh = DEFAULT_THRESHOLD if threshold is None else threshold
+    probs = np.asarray(model.predict_proba(feat_df[FEATURE_COLS]))[:, 1]
+    smooth_prob = (
+        pd.Series(probs)
+        .rolling(window=5, center=True, min_periods=1)
+        .mean()
+        .to_numpy()
+    )
+    is_flagged = smooth_prob >= thresh
+    if not np.any(is_flagged):
+        return []
 
+    timestamps = feat_df["timestamp"].to_numpy()
     segments = []
-    for _, group in feat_df[feat_df["is_flagged"]].groupby("block"):
-        start = float(group["timestamp"].iloc[0])
-        end = float(group["timestamp"].iloc[-1] + sample_every_sec)
-        if (end - start) >= sample_every_sec:
+    in_seg = False
+    start = 0.0
+
+    for t, flag in zip(timestamps, is_flagged):
+        if flag and not in_seg:
+            start = float(t)
+            in_seg = True
+        elif not flag and in_seg:
+            end = float(t)
+            if (end - start) >= 0.5:
+                segments.append([round(start, 3), round(end, 3)])
+            in_seg = False
+
+    if in_seg:
+        end = float(timestamps[-1] + sample_every_sec)
+        if (end - start) >= 0.5:
             segments.append([round(start, 3), round(end, 3)])
 
     return segments
 
 
 if __name__ == "__main__":
-    # Supports passing either a video URL or a JSON file path as the first CLI argument
     arg = sys.argv[1] if len(sys.argv) > 1 else (
         "https://lapse-legacy.hackclub-assets.com/timelapses/mzOxCrpm8LVL/timelapse-mzOxCrpm8LVL.mp4"
     )
