@@ -49,15 +49,22 @@ def _download_bytes(video_url: str) -> bytes:
         return resp.read()
 
 
-def extract_video_features(video_url: str, sample_every_sec: float = 0.25) -> dict | None:
+def extract_video_features(video_source: str, sample_every_sec: float = 0.25) -> pd.DataFrame:
     tmp_path = None
+    is_local = os.path.exists(video_source)
     try:
-        raw_bytes = _download_bytes(video_url)
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp_file:
-            tmp_path = tmp_file.name
-            tmp_file.write(raw_bytes)
+        if is_local:
+            video_path = video_source
+        else:
+            req = urllib.request.Request(video_source, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp, tempfile.NamedTemporaryFile(
+                delete=False, suffix=".mp4"
+            ) as tmp_file:
+                tmp_path = tmp_file.name
+                tmp_file.write(resp.read())
+            video_path = tmp_path
 
-        cap = cv2.VideoCapture(tmp_path)
+        cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
             return None
 
