@@ -1,4 +1,4 @@
-# Timelapse Activity Detector
+# Lapse Fraud Detector
 
 Finds non-coding segments (YouTube, games, static/AFK screens) in Lapse timelapses and outputs `[start, end]` timestamps for them.
 
