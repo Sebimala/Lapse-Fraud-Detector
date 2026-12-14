@@ -1,3 +1,7 @@
 import pandas as pd
 
-pd.DataFrame({'Bob': ['I liked it.', 'It was awful.'], 'Sue': ['Pretty good.', 'Bland.']})
+train_file_path = 'Sebimala/ml/train.json'
+train_data = pd.read_json(train_file_path) 
+train_data.columns
+
+    
