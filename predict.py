@@ -49,19 +49,17 @@ def _download_bytes(video_url: str) -> bytes:
         return resp.read()
 
 
-def extract_video_features(video_source: str, sample_every_sec: float = 0.25) -> pd.DataFrame:
+def extract_video_features(video_source: str, sample_every_sec: float = 0.25) -> dict | None:
     tmp_path = None
     is_local = os.path.exists(video_source)
     try:
         if is_local:
             video_path = video_source
         else:
-            req = urllib.request.Request(video_source, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=30) as resp, tempfile.NamedTemporaryFile(
-                delete=False, suffix=".mp4"
-            ) as tmp_file:
+            raw_bytes = _download_bytes(video_source)
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp_file:
                 tmp_path = tmp_file.name
-                tmp_file.write(resp.read())
+                tmp_file.write(raw_bytes)
             video_path = tmp_path
 
         cap = cv2.VideoCapture(video_path)
@@ -151,8 +149,8 @@ def extract_video_features(video_source: str, sample_every_sec: float = 0.25) ->
     }
 
 
-def predict(video_url: str, sample_every_sec: float = 0.25, threshold: float | None = None) -> list[list[float]]:
-    extracted = extract_video_features(video_url, sample_every_sec=sample_every_sec)
+def predict(video_source: str, sample_every_sec: float = 0.25, threshold: float | None = None) -> list[list[float]]:
+    extracted = extract_video_features(video_source, sample_every_sec=sample_every_sec)
     if extracted is None:
         return []
 
@@ -193,7 +191,13 @@ if __name__ == "__main__":
     if arg.endswith(".json") and os.path.exists(arg):
         with open(arg, "r", encoding="utf-8") as f:
             items = json.load(f)
-        out = [{"id": item.get("id"), "segments": predict(item["video_url"])} for item in items]
+        out = [
+            {
+                "id": item.get("id"),
+                "segments": predict(item.get("video_path") or item.get("file_path") or item["video_url"]),
+            }
+            for item in items
+        ]
         print(json.dumps(out))
     else:
         print(json.dumps({"video_url": arg, "segments": predict(arg)}))
