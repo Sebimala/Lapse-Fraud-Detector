@@ -141,7 +141,7 @@ def _process_single_row(row_dict: dict, sample_every_sec: float) -> pd.DataFrame
 def build_dataset(
     train_json_path: str,
     sample_every_sec: float = 0.25,
-    max_videos: int | None = 120,
+    max_videos=120,
     workers: int = 8,
 ) -> pd.DataFrame:
     """Builds a balanced labeled pandas training dataset from train.json."""
@@ -151,10 +151,15 @@ def build_dataset(
         has_seg = videos_df[videos_df["segments"].str.len() > 0]
         no_seg = videos_df[videos_df["segments"].str.len() == 0]
         half = max_videos // 2
-        videos_df = pd.concat([
-            has_seg.sample(min(len(has_seg), half), random_state=42),
-            no_seg.sample(min(len(no_seg), max_videos - half), random_state=42),
-        ], ignore_index=True)
+        videos_df = pd.DataFrame(
+            pd.concat(
+                [
+                    has_seg.sample(min(len(has_seg), half), random_state=42),
+                    no_seg.sample(min(len(no_seg), max_videos - half), random_state=42),
+                ],
+                ignore_index=True,
+            )
+        )
 
     records = videos_df.to_dict(orient="records")
     total = len(records)
@@ -256,8 +261,8 @@ def predict_segments(
 
 
 if __name__ == "__main__":
-    # Uses 120 balanced videos (60 with segments, 60 without). Set max_videos=None for more.
-    df = build_dataset("train.json", sample_every_sec=0.25, max_videos=120, workers=8)
+    # Increase max_videos (up to 2146) and workers (e.g., 16) on your local machine after a quick test
+    df = build_dataset("train.json", sample_every_sec=0.25, max_videos=120, workers=16)
     clf = train_decision_tree(df, model_path="activity_tree.joblib")
 
     test_url = "https://lapse-legacy.hackclub-assets.com/timelapses/mzOxCrpm8LVL/timelapse-mzOxCrpm8LVL.mp4"
