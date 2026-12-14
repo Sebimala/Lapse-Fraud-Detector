@@ -1,14 +1,16 @@
+import json
 import os
 import tempfile
 import urllib.request
-import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 import cv2
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.tree import DecisionTreeClassifier, export_text
-from sklearn.model_selection import GroupKFold
 from sklearn.metrics import f1_score
+from sklearn.model_selection import GroupKFold
+from sklearn.tree import DecisionTreeClassifier, export_text
 
 
 FEATURE_COLS = [
@@ -22,7 +24,7 @@ FEATURE_COLS = [
 
 
 def load_train_json(path: str) -> pd.DataFrame:
-    """Loads train.json and safely recovers complete entries if the file is truncated."""
+    """Loads train.json and safely recovers complete entries if truncated."""
     with open(path, "r", encoding="utf-8") as f:
         raw = f.read().strip()
     try:
@@ -32,7 +34,8 @@ def load_train_json(path: str) -> pd.DataFrame:
         records = json.loads(raw[: last_complete + 1] + "]")
     return pd.DataFrame(records)
 
-def extract_video_features(video_url: str, sample_every_sec: float = 1.0) -> pd.DataFrame:
+
+def extract_video_features(video_url: str, sample_every_sec: float = 0.25) -> pd.DataFrame:
     """Downloads an online MP4/WebM to a temp file and extracts visual & motion features."""
     tmp_path = None
     try:
@@ -45,7 +48,6 @@ def extract_video_features(video_url: str, sample_every_sec: float = 1.0) -> pd.
 
         cap = cv2.VideoCapture(tmp_path)
         if not cap.isOpened():
-            print(f"[Warning] Could not decode video: {video_url}")
             return pd.DataFrame()
 
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
@@ -61,7 +63,7 @@ def extract_video_features(video_url: str, sample_every_sec: float = 1.0) -> pd.
                 break
 
             if frame_idx % step == 0:
-                t = round(frame_idx / fps, 2)
+                t = round(frame_idx / fps, 3)
 
                 small = cv2.resize(frame, (320, 180))
                 rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
@@ -122,30 +124,57 @@ def extract_video_features(video_url: str, sample_every_sec: float = 1.0) -> pd.
     return df
 
 
-def build_dataset(train_json_path: str, sample_every_sec: float = 1.0, max_videos: int | None = None) -> pd.DataFrame:
-    """Builds the labeled pandas training dataset from train.json."""
+def _process_single_row(row_dict: dict, sample_every_sec: float) -> pd.DataFrame:
+    feat_df = extract_video_features(row_dict["video_url"], sample_every_sec=sample_every_sec)
+    if feat_df.empty:
+        return feat_df
+
+    feat_df["video_id"] = row_dict["id"]
+    feat_df["person"] = row_dict["person"]
+    segments = row_dict["segments"]
+    feat_df["label"] = feat_df["timestamp"].apply(
+        lambda t: int(any(start <= t <= end for start, end in segments))
+    )
+    return feat_df
+
+
+def build_dataset(
+    train_json_path: str,
+    sample_every_sec: float = 0.25,
+    max_videos: int | None = 120,
+    workers: int = 8,
+) -> pd.DataFrame:
+    """Builds a balanced labeled pandas training dataset from train.json."""
     videos_df = load_train_json(train_json_path)
+
     if max_videos is not None:
-        videos_df = videos_df.head(max_videos)
+        has_seg = videos_df[videos_df["segments"].str.len() > 0]
+        no_seg = videos_df[videos_df["segments"].str.len() == 0]
+        half = max_videos // 2
+        videos_df = pd.concat([
+            has_seg.sample(min(len(has_seg), half), random_state=42),
+            no_seg.sample(min(len(no_seg), max_videos - half), random_state=42),
+        ], ignore_index=True)
 
+    records = videos_df.to_dict(orient="records")
+    total = len(records)
     all_frames = []
-    total = len(videos_df)
 
-    for idx, (_, row) in enumerate(videos_df.iterrows(), start=1):
-        print(f"[{idx}/{total}] Extracting frames from {row['id']} ({row['person']})...")
-        feat_df = extract_video_features(row["video_url"], sample_every_sec=sample_every_sec)
-        if feat_df.empty:
-            continue
-
-        feat_df["video_id"] = row["id"]
-        feat_df["person"] = row["person"]
-        feat_df["label"] = feat_df["timestamp"].apply(
-            lambda t: int(any(start <= t <= end for start, end in row["segments"]))
-        )
-        all_frames.append(feat_df)
+    print(f"Extracting frames from {total} videos using {workers} threads...")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_process_single_row, rec, sample_every_sec): rec["id"]
+            for rec in records
+        }
+        for done_idx, future in enumerate(as_completed(futures), start=1):
+            res_df = future.result()
+            if not res_df.empty:
+                all_frames.append(res_df)
+            if done_idx % 20 == 0 or done_idx == total:
+                print(f"Progress: {done_idx}/{total} videos processed")
 
     if not all_frames:
-        raise RuntimeError("No frames were extracted from any video. Check network access or URLs.")
+        raise RuntimeError("No frames were extracted from any video.")
 
     dataset = pd.concat(all_frames, ignore_index=True)
     dataset.to_csv("training_frames.csv", index=False)
@@ -167,18 +196,18 @@ def train_decision_tree(dataset: pd.DataFrame, model_path: str = "activity_tree.
         for train_idx, val_idx in gkf.split(X, y, groups):
             tree = DecisionTreeClassifier(
                 max_depth=6,
-                min_samples_leaf=10,
+                min_samples_leaf=15,
                 class_weight="balanced",
                 random_state=42,
             )
             tree.fit(X.iloc[train_idx], y.iloc[train_idx])
             preds = tree.predict(X.iloc[val_idx])
-            scores.append(f1_score(y.iloc[val_idx], preds))
+            scores.append(f1_score(y.iloc[val_idx], preds, zero_division=0))
         print(f"Cross-person F1 score: {np.mean(scores):.3f}")
 
     final_tree = DecisionTreeClassifier(
         max_depth=6,
-        min_samples_leaf=10,
+        min_samples_leaf=15,
         class_weight="balanced",
         random_state=42,
     )
@@ -193,53 +222,45 @@ def train_decision_tree(dataset: pd.DataFrame, model_path: str = "activity_tree.
 def predict_segments(
     video_url: str,
     model: DecisionTreeClassifier,
-    sample_every_sec: float = 1.0,
+    sample_every_sec: float = 0.25,
     threshold: float = 0.5,
     smooth_window: int = 3,
-    min_segment_sec: float = 2.0,
+    min_segment_sec: float = 0.25,
 ) -> dict:
-    """Predicts [start, end] timestamps of relevant activity for an online MP4."""
+    """Predicts [start, end] timestamps for an online MP4."""
     feat_df = extract_video_features(video_url, sample_every_sec=sample_every_sec)
     if feat_df.empty:
         return {"video_url": video_url, "segments": []}
 
-    # Probability of class 1 (relevant: coding, PCB layout, game dev)
     probs = np.asarray(model.predict_proba(feat_df[FEATURE_COLS]))
     feat_df["prob"] = probs[:, 1]
 
-    # Force completely static screens (no motion across rolling window) to 0
-    feat_df.loc[feat_df["diff_roll_mean"] < 0.8, "prob"] = 0.0
-
-    # Smooth out 1-frame noise or quick Alt-Tabs
     feat_df["smooth_prob"] = (
         feat_df["prob"].rolling(window=smooth_window, center=True, min_periods=1).mean()
     )
-    feat_df["is_relevant"] = feat_df["smooth_prob"] >= threshold
-
-    # Group consecutive relevant frames into [start, end] intervals
-    feat_df["block"] = (feat_df["is_relevant"] != feat_df["is_relevant"].shift()).cumsum()
+    feat_df["is_flagged"] = feat_df["smooth_prob"] >= threshold
+    feat_df["block"] = (feat_df["is_flagged"] != feat_df["is_flagged"].shift()).cumsum()
 
     segments = []
-    for _, group in feat_df[feat_df["is_relevant"]].groupby("block"):
+    for _, group in feat_df[feat_df["is_flagged"]].groupby("block"):
         start = float(group["timestamp"].iloc[0])
         end = float(group["timestamp"].iloc[-1] + sample_every_sec)
         if (end - start) >= min_segment_sec:
-            segments.append([round(start, 2), round(end, 2)])
+            segments.append([round(start, 3), round(end, 3)])
 
     return {
         "video_url": video_url,
-        "duration": round(float(feat_df["timestamp"].max() + sample_every_sec), 2),
+        "duration": round(float(feat_df["timestamp"].max() + sample_every_sec), 3),
         "segments": segments,
     }
 
 
 if __name__ == "__main__":
-    # 1. Extract features from train.json (limit to 15 videos for a quick test)
-    df = build_dataset("train.json", sample_every_sec=1.0, max_videos=15)
+    # Uses 120 balanced videos (60 with segments, 60 without). Set max_videos=None for more.
+    df = build_dataset("train.json", sample_every_sec=0.25, max_videos=120, workers=8)
     clf = train_decision_tree(df, model_path="activity_tree.joblib")
 
-    # 2. Run prediction on your Lapse MP4 link
     test_url = "https://lapse-legacy.hackclub-assets.com/timelapses/mzOxCrpm8LVL/timelapse-mzOxCrpm8LVL.mp4"
-    result = predict_segments(test_url, clf, sample_every_sec=1.0)
-    print("\nPredicted Relevant Segments:")
+    result = predict_segments(test_url, clf, sample_every_sec=0.25)
+    print("\nPredicted Segments:")
     print(json.dumps(result, indent=2))
