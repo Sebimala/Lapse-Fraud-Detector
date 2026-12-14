@@ -1,0 +1,4 @@
+.venv/
+train.json
+training_frames.csv
+__pycache__/
